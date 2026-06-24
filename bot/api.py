@@ -1,187 +1,164 @@
+# api.py
+import ssl
 import time
+import logging
+import asyncio
+from typing import Any
+
 from aiohttp import web
-from pydantic import BaseModel, validator, ValidationError
+from pydantic import BaseModel, field_validator, ValidationError
 from tortoise import Tortoise
-from utils.cache import get_cache, set_cache
-from utils.database import Session, User
 from decouple import config
 
-#  Request Schemas
+from utils.jwt_ import create_token, verify_token
+from utils.cache import get_cache, set_cache
+from utils.database import Session, User
+
+logger = logging.getLogger(__name__)
+
+# Pydantic sxema
 class OTPSchema(BaseModel):
     otp_code: str
 
-    @validator("otp_code")
-    def otp_must_be_six_digits(cls, v):
+    @field_validator("otp_code")
+    @classmethod
+    def otp_must_be_six_digits(cls, v: str) -> str:
         if not v.isdigit() or len(v) != 6:
-            raise ValueError("OTP 6 xonali bo‘lishi kerak")
+            raise ValueError("OTP 6 xonali raqam bo'lishi kerak")
         return v
 
-# RATE Limit
-@web.middleware
-async def rate_limit_middleware(request, handler):
-    ip = request.remote or "ip"
-    key = f"rate:{ip}:{request.path}:{request.method}"
-    data, expire_at = get_cache(key)
-    now = time.time()
-    if data is None:
-        set_cache(key, 1, 10)
-    else:
-        if data >= 5:  # maksimal 5 so'rov
-            return web.json_response({"error": "Too many requests"}, status=429)
-        set_cache(key, data + 1, int(expire_at - now))
-    
-    return await handler(request)
 
-# CORS Middleware
+# Middleware-lar
 @web.middleware
-async def cors_middleware(request, handler):
+async def cors_middleware(request: web.Request, handler: Any) -> web.Response:
     if request.method == "OPTIONS":
-        return web.Response(headers={
-            "Access-Control-Allow-Origin": "*", # server ip yoke DNS --> (Hozir hammaga ro'xsat bor "*")
-            "Access-Control-Allow-Methods": "GET, POST",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
-        })
-
+        return web.Response(
+            headers={
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            }
+        )
     response = await handler(request)
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     return response
 
 
-# Auth Middleware
 @web.middleware
-async def auth_middleware(request, handler):
-    protected = {"/api/user", "/api/verify"}
-    """
-        Auth Middleware
+async def rate_limit_middleware(request: web.Request, handler: Any) -> web.Response:
+    ip = request.remote or "unknown"
+    key = f"rate:{ip}:{request.path}:{request.method}"
+    count, expire_at = get_cache(key)
+    now = time.time()
 
-        Bu middleware quyidagilarni bajaradi:
-
-        1. Faqat `protected` ro‘yxatidagi routelarda token talab qilinadi.
-        2. Request header-dan "Authorization" maydonini oladi.
-        3. Agar token mavjud bo‘lmasa, 401 status bilan xato qaytaradi.
-        4. Agar token noto‘g‘ri formatda bo‘lsa, 401 status bilan xato qaytaradi.
-        5. Token orqali Session bazasidan foydalanuvchi sessiyasini tekshiradi.
-        6. Agar token mos kelmasa, 401 status bilan xato qaytaradi.
-        7. Foydalanuvchi sessiyasi topilsa, request obyektiga `user_id` qo‘shiladi.
-        Shu bilan har bir endpoint ichida `request["user_id"]` orqali
-        hozirgi foydalanuvchini aniqlash mumkin.
-    """
-
-    if request.path in protected:
-        auth = request.headers.get("Authorization")
-        if not auth:
-            return web.json_response({"error": "Token required"}, status=401)
-
-        parts = auth.split(" ")
-        if len(parts) != 2:
-            return web.json_response({"error": "Invalid Authorization format"}, status=401)
-
-        token = parts[1]
-        session = await Session.get_or_none(jwt_token=token)
-        if not session:
-            return web.json_response({"error": "Invalid token"}, status=401)
-
-        request["user_id"] = session.user_id
+    if count is None:
+        set_cache(key, 1, 10)
+    elif count >= 5:
+        return web.json_response({"error": "Too many requests"}, status=429)
+    else:
+        set_cache(key, count + 1, max(1, int(expire_at - now)))
 
     return await handler(request)
 
 
+# Himoyalangan yo'llar
+_PROTECTED_PATHS = {"/api/user", "/api/verify"}
 
 
-#  App 
-app = web.Application(middlewares=[cors_middleware, rate_limit_middleware, auth_middleware])
+@web.middleware
+async def auth_middleware(request: web.Request, handler: Any) -> web.Response:
+    if request.path not in _PROTECTED_PATHS:
+        return await handler(request)
+
+    auth_header = request.headers.get("Authorization", "")
+    parts = auth_header.split()
+
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return web.json_response({"error": "Token kerak"}, status=401)
+
+    token = parts[1]
+    payload = await verify_token(token)
+    if payload is None:
+        return web.json_response({"error": "Token noto'g'ri yoki eskirgan"}, status=401)
+    telegram_id = payload.get("telegram_id")
+    request["telegram_id"] = telegram_id
+    return await handler(request)
 
 
-#  health 
-async def health_check(request):
+
+# Handler-lar
+async def health_check(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
-async def otp_login(request):
-    """
-    Tizimga kirish uchin login qilganda foydalanovchidan
-    faqat http request body uchin otp_code talab qilinadi!.
-    otp_code --> bu string formatda va raqamlardan iborat
-    masalan: "152535".
-    opt_code uzinligi(length) 6 ta belgidan iborat bo'lish talab qilinadi.
-    Json format:
-        {
-            "otp_code": "123456"
-        }
-    Http request:
-        curl -X POST "http://localhost:8080/login" \
-            -H "Content-Type: application/json" \
-            -d '{"otp_code": "123456"}'
-    """
+async def otp_login(request: web.Request) -> web.Response:
     try:
-        payload = OTPSchema(**await request.json())
-    except ValidationError as e:
-        return web.json_response({"error": str(e)}, status=400)
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "JSON formatda yuborilishi kerak"}, status=400)
+
+    try:
+        payload = OTPSchema(**body)
+    except ValidationError as exc:
+        return web.json_response({"error": exc.errors()}, status=422)
 
     otp = payload.otp_code
-    ip = request.remote or "ip"
-    otp_key = f"otp:{ip}:{otp}"
+    ip = request.remote or "unknown"
 
-    data, expire_at = get_cache(otp_key)
-    if data is None:
-        set_cache(otp_key, 1, 60)  # 1 minut ichida 2 ta urinish opt code orqali.
-    elif data > 2:
-        return web.json_response({"error": "Too many OTP attempts"}, status=429)
+    # --- OTP urinishlar cheklovi ---
+    otp_attempt_key = f"otp_attempt:{ip}:{otp}"
+    attempts, expire_at = get_cache(otp_attempt_key)
+    now = time.time()
+
+    if attempts is None:
+        set_cache(otp_attempt_key, 1, 60)
+    elif attempts >= 3:
+        return web.json_response({"error": "OTP uchun juda ko'p urinish"}, status=429)
     else:
-        set_cache(otp_key, data + 1, int(expire_at - time.time()))
+        set_cache(otp_attempt_key, attempts + 1, max(1, int(expire_at - now)))
 
-    # Cache dan olish
-    data, expire_at = get_cache(otp)
+    # 1. KESH TEKSHIRUV: Endi keshdan 'telegram_id' chiqadi!
+    telegram_id, _ = get_cache(otp)
+    if telegram_id is None:
+        return web.json_response({"error": "OTP eskirgan yoki noto'g'ri"}, status=400)
 
-    # Agar cache bo'lmasa yoki muddati o'tgan bo'lsa
-    if data is None or expire_at is None or expire_at < time.time():
-        return web.json_response({"error": "OTP expired or invalid"}, status=400)
+    # 2. BAZADAN TEKSHIRUV: telegram_id orqali foydalanuvchini topamiz
+    user = await User.get_or_none(telegram_id=telegram_id)
+    if user is None:
+        return web.json_response({"error": "Foydalanuvchi topilmadi"}, status=400)
 
+    # 3. SESSUYANU OLISH: User FK orqali uning OneToOne sessiyasini yuklaymiz
+    session = await Session.get_or_none(user_id=user.id)
+    if session is None:
+        return web.json_response({"error": "Sessiya topilmadi"}, status=400)
 
-    session = await Session.get_or_none(secret_key=data)
-    if not session:
-        return web.json_response({"error": "Invalid session"}, status=400)
-    
-    last_login_time = str(session.last_login)
-    # Userni olish
-    user = await User.get(id=session.user_id)
+    jwt_token, _ = get_cache(f"jwt:{telegram_id}")
+    if not jwt_token:
+        iat, jwt_token, exp = create_token(user.telegram_id)
+        session.iat = iat
+        session.exp = exp
+        await session.save()
 
     return web.json_response({
-        "token": session.jwt_token,
+        "token": jwt_token,
         "user": {
             "user_id": user.telegram_id,
             "username": user.username,
             "phone": user.phone,
             "full_name": user.full_name,
-            "last_login": last_login_time,
-        }
+            "last_login": str(session.last_login),
+        },
     })
 
 
-
-async def get_user(request):
-    """
-    Foydalanavchi ma'lumotlarini olish uchin u ro'yxatddan o'tgan bo'lishi lozim.
-    auth_middleware funksiyasi foydalanovchi jwt(json web token) ni tekshiradi.
-    HTTP GET --> /api/user endpoint
-    HTTP Response:
-        {
-            "user": {
-                "full_name": "",
-                "telegram_id": 0,
-                "created_at": 2024-12-7 ...,
-                "last_login": 2024-12-8 ...,
-            }
-        }
-    """
-    user = await User.get(id=request["user_id"])
-    
+async def get_user(request: web.Request) -> web.Response:
+    user = await User.get(telegram_id=request["telegram_id"])
     try:
-        session = await user.session
-        last_login_time = str(session.last_login)
-    except:
-        last_login_time = None
+        session = await Session.get_or_none(user_id=user.id)
+        last_login = str(session.last_login) if session else None
+    except Exception:
+        last_login = None
 
     return web.json_response({
         "user": {
@@ -189,17 +166,19 @@ async def get_user(request):
             "username": user.username,
             "phone": user.phone,
             "full_name": user.full_name,
-            "last_login": last_login_time,
+            "last_login": last_login,
         }
     })
 
-async def verify(request):
-    """
-    Bu funksiya faqat status konni qaytaradi.
-    Qolgan ishni (middleware) hal qiladi.
-    """
-    return web.Response(status=200)  # middleware tekshiradi
 
+async def verify(request: web.Request) -> web.Response:
+    return web.Response(status=200)
+
+
+# App xizmati
+app = web.Application(
+    middlewares=[cors_middleware, rate_limit_middleware, auth_middleware]
+)
 
 app.add_routes([
     web.get("/", health_check),
@@ -208,29 +187,26 @@ app.add_routes([
     web.get("/api/verify", verify),
 ])
 
+# DB ulanish qismi
+async def init_db() -> None:
+    is_ssl = config("DB_SSL", cast=bool, default=False)
+    ssl_ctx = ssl.create_default_context() if is_ssl else False
 
-import ssl
-
-async def init_db():
-    ssl_ctx = ssl.create_default_context()
-    DB_HOST = config("DB_HOST")
-    BD_USER = config("BD_USER")
-    DB_PASSWORD = config("DB_PASSWORD")
-    DB_DATABASE = config("DB_DATABASE")
     await Tortoise.init(
         config={
             "connections": {
                 "default": {
                     "engine": "tortoise.backends.asyncpg",
                     "credentials": {
-                        "host": DB_HOST,
-                        "port": 5432,
-                        "user": BD_USER,
-                        "password": DB_PASSWORD,
-                        "database": DB_DATABASE,
-                        "ssl": ssl_ctx,
+                        "host": config("DB_HOST"),
+                        "port": int(config("DB_PORT", default=5432)),
+                        "user": config("DB_USER"),
+                        "password": config("DB_PASSWORD"),
+                        "database": config("DB_DATABASE"),
+                        "ssl": ssl_ctx, # 🌟 False bo'lsa mahalliy dockerda SSL talab qilmaydi
                     },
                 }
+            
             },
             "apps": {
                 "models": {
@@ -240,13 +216,5 @@ async def init_db():
             },
         }
     )
-
+    # Jadvallarni bazada avtomat hosil qilish
     await Tortoise.generate_schemas()
-    print("PostgreSQL (Neon SSL) Ready")
-
-
-
-if __name__ == "__main__":
-    import asyncio
-    asyncio.run(init_db())
-    web.run_app(app, host="0.0.0.0", port=8080)
