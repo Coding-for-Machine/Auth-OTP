@@ -1,22 +1,40 @@
-# api.py
 import ssl
 import time
 import logging
-import asyncio
 from typing import Any
 
 from aiohttp import web
 from pydantic import BaseModel, field_validator, ValidationError
 from tortoise import Tortoise
+from tortoise.exceptions import OperationalError
 from decouple import config
 
 from utils.jwt_ import create_token, verify_token
-from utils.cache import get_cache, set_cache
+from utils.cache import get_cache, set_cache, delete_cache
 from utils.database import Session, User
 
 logger = logging.getLogger(__name__)
 
-# Pydantic sxema
+
+# ── CORS sozlamalari (.env dan) ───────────────────────────────────
+
+def _load_cors_config() -> dict:
+    origins_raw = config("CORS_ALLOW_ORIGINS", default="*")
+    origins = [o.strip() for o in origins_raw.split(",") if o.strip()]
+
+    return {
+        "origins": set(origins),
+        "allow_all": "*" in origins,
+        "methods": config("CORS_ALLOW_METHODS", default="GET, POST, OPTIONS"),
+        "headers": config("CORS_ALLOW_HEADERS", default="Content-Type, Authorization"),
+        "max_age": config("CORS_MAX_AGE", default="600"),
+    }
+
+_CORS = _load_cors_config()
+
+
+# ── Pydantic schema ───────────────────────────────────────────────
+
 class OTPSchema(BaseModel):
     otp_code: str
 
@@ -28,41 +46,69 @@ class OTPSchema(BaseModel):
         return v
 
 
-# Middleware-lar
+# ── Middleware-lar ────────────────────────────────────────────────
+
+@web.middleware
+async def error_middleware(request: web.Request, handler: Any) -> web.Response:
+    try:
+        return await handler(request)
+    except web.HTTPException as e:
+        return web.json_response({"error": e.reason}, status=e.status)
+    except Exception as e:
+        logger.exception("Kutilmagan xato [%s %s]: %s", request.method, request.path, e)
+        return web.json_response({"error": "Ichki server xatosi"}, status=500)
+
+
 @web.middleware
 async def cors_middleware(request: web.Request, handler: Any) -> web.Response:
+    origin = request.headers.get("Origin", "")
+
+    # Origin ruxsatini tekshiramiz
+    origin_allowed = _CORS["allow_all"] or origin in _CORS["origins"]
+    allowed_origin = "*" if _CORS["allow_all"] else (origin if origin_allowed else "")
+
     if request.method == "OPTIONS":
+        if not origin_allowed:
+            return web.Response(status=403)
         return web.Response(
+            status=204,
             headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type, Authorization",
-            }
+                "Access-Control-Allow-Origin": allowed_origin,
+                "Access-Control-Allow-Methods": _CORS["methods"],
+                "Access-Control-Allow-Headers": _CORS["headers"],
+                "Access-Control-Max-Age": _CORS["max_age"],
+            },
         )
+
     response = await handler(request)
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+
+    if origin_allowed and allowed_origin:
+        response.headers["Access-Control-Allow-Origin"] = allowed_origin
+        response.headers["Access-Control-Allow-Methods"] = _CORS["methods"]
+        response.headers["Access-Control-Allow-Headers"] = _CORS["headers"]
+
     return response
 
 
 @web.middleware
 async def rate_limit_middleware(request: web.Request, handler: Any) -> web.Response:
-    ip = request.remote or "unknown"
-    key = f"rate:{ip}:{request.path}:{request.method}"
-    count, expire_at = get_cache(key)
-    now = time.time()
+    try:
+        ip = request.remote or "unknown"
+        key = f"rate:{ip}:{request.path}:{request.method}"
+        count, _ = await get_cache(key)
 
-    if count is None:
-        set_cache(key, 1, 10)
-    elif count >= 5:
-        return web.json_response({"error": "Too many requests"}, status=429)
-    else:
-        set_cache(key, count + 1, max(1, int(expire_at - now)))
+        if count is None:
+            await set_cache(key, 1, 10)
+        elif int(count) >= 5:
+            return web.json_response({"error": "Too many requests"}, status=429)
+        else:
+            await set_cache(key, int(count) + 1, 10)
+    except Exception as e:
+        logger.error("Rate limit xatosi: %s", e)
 
     return await handler(request)
 
 
-# Himoyalangan yo'llar
 _PROTECTED_PATHS = {"/api/user", "/api/verify"}
 
 
@@ -77,17 +123,21 @@ async def auth_middleware(request: web.Request, handler: Any) -> web.Response:
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return web.json_response({"error": "Token kerak"}, status=401)
 
-    token = parts[1]
-    payload = await verify_token(token)
+    try:
+        payload = await verify_token(parts[1])
+    except Exception as e:
+        logger.error("Token tekshirishda xato: %s", e)
+        return web.json_response({"error": "Token tekshirishda xato"}, status=401)
+
     if payload is None:
         return web.json_response({"error": "Token noto'g'ri yoki eskirgan"}, status=401)
-    telegram_id = payload.get("telegram_id")
-    request["telegram_id"] = telegram_id
+
+    request["telegram_id"] = payload.get("telegram_id")
     return await handler(request)
 
 
+# ── Handler-lar ───────────────────────────────────────────────────
 
-# Handler-lar
 async def health_check(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
@@ -106,39 +156,61 @@ async def otp_login(request: web.Request) -> web.Response:
     otp = payload.otp_code
     ip = request.remote or "unknown"
 
-    # --- OTP urinishlar cheklovi ---
-    otp_attempt_key = f"otp_attempt:{ip}:{otp}"
-    attempts, expire_at = get_cache(otp_attempt_key)
-    now = time.time()
+    try:
+        otp_attempt_key = f"otp_attempt:{ip}:{otp}"
+        attempts, _ = await get_cache(otp_attempt_key)
 
-    if attempts is None:
-        set_cache(otp_attempt_key, 1, 60)
-    elif attempts >= 3:
-        return web.json_response({"error": "OTP uchun juda ko'p urinish"}, status=429)
-    else:
-        set_cache(otp_attempt_key, attempts + 1, max(1, int(expire_at - now)))
+        if attempts is None:
+            await set_cache(otp_attempt_key, 1, 60)
+        elif int(attempts) >= 3:
+            return web.json_response({"error": "OTP uchun juda ko'p urinish"}, status=429)
+        else:
+            await set_cache(otp_attempt_key, int(attempts) + 1, 60)
+    except Exception as e:
+        logger.error("OTP attempt kesh xatosi: %s", e)
 
-    # 1. KESH TEKSHIRUV: Endi keshdan 'telegram_id' chiqadi!
-    telegram_id, _ = get_cache(otp)
+    try:
+        telegram_id, _ = await get_cache(otp)
+    except Exception as e:
+        logger.error("OTP kesh o'qishda xato: %s", e)
+        return web.json_response({"error": "Ichki xato, qayta urinib ko'ring"}, status=500)
+
     if telegram_id is None:
         return web.json_response({"error": "OTP eskirgan yoki noto'g'ri"}, status=400)
 
-    # 2. BAZADAN TEKSHIRUV: telegram_id orqali foydalanuvchini topamiz
-    user = await User.get_or_none(telegram_id=telegram_id)
-    if user is None:
-        return web.json_response({"error": "Foydalanuvchi topilmadi"}, status=400)
+    try:
+        user = await User.get_or_none(telegram_id=telegram_id)
+        if user is None:
+            return web.json_response({"error": "Foydalanuvchi topilmadi"}, status=404)
 
-    # 3. SESSUYANU OLISH: User FK orqali uning OneToOne sessiyasini yuklaymiz
-    session = await Session.get_or_none(user_id=user.id)
-    if session is None:
-        return web.json_response({"error": "Sessiya topilmadi"}, status=400)
+        if not user.is_active:
+            return web.json_response({"error": "Foydalanuvchi bloklangan"}, status=403)
 
-    jwt_token, _ = get_cache(f"jwt:{telegram_id}")
-    if not jwt_token:
-        iat, jwt_token, exp = create_token(user.telegram_id)
-        session.iat = iat
-        session.exp = exp
-        await session.save()
+        session = await Session.get_or_none(user_id=user.id)
+        if session is None:
+            return web.json_response({"error": "Sessiya topilmadi"}, status=404)
+    except OperationalError as e:
+        logger.error("DB xatosi: %s", e)
+        return web.json_response({"error": "Ma'lumotlar bazasi xatosi"}, status=503)
+    except Exception as e:
+        logger.error("Kutilmagan DB xatosi: %s", e)
+        return web.json_response({"error": "Ichki xato"}, status=500)
+
+    try:
+        jwt_token, _ = await get_cache(f"jwt:{telegram_id}")
+        if not jwt_token:
+            iat, jwt_token, exp = create_token(user.telegram_id)
+            session.iat = iat
+            session.exp = exp
+            await session.save()
+    except Exception as e:
+        logger.error("JWT yaratishda xato: %s", e)
+        return web.json_response({"error": "Token yaratishda xato"}, status=500)
+
+    try:
+        await delete_cache(otp, otp_attempt_key, f"jwt:{telegram_id}", f"otp_code:{telegram_id}")
+    except Exception as e:
+        logger.error("Kesh tozalashda xato: %s", e)
 
     return web.json_response({
         "token": jwt_token,
@@ -153,12 +225,20 @@ async def otp_login(request: web.Request) -> web.Response:
 
 
 async def get_user(request: web.Request) -> web.Response:
-    user = await User.get(telegram_id=request["telegram_id"])
     try:
+        user = await User.get_or_none(telegram_id=request["telegram_id"])
+        if user is None:
+            return web.json_response({"error": "Foydalanuvchi topilmadi"}, status=404)
+
         session = await Session.get_or_none(user_id=user.id)
         last_login = str(session.last_login) if session else None
-    except Exception:
-        last_login = None
+
+    except OperationalError as e:
+        logger.error("DB xatosi get_user: %s", e)
+        return web.json_response({"error": "Ma'lumotlar bazasi xatosi"}, status=503)
+    except Exception as e:
+        logger.error("get_user xatosi: %s", e)
+        return web.json_response({"error": "Ichki xato"}, status=500)
 
     return web.json_response({
         "user": {
@@ -175,9 +255,15 @@ async def verify(request: web.Request) -> web.Response:
     return web.Response(status=200)
 
 
-# App xizmati
+# ── App ───────────────────────────────────────────────────────────
+
 app = web.Application(
-    middlewares=[cors_middleware, rate_limit_middleware, auth_middleware]
+    middlewares=[
+        error_middleware,
+        cors_middleware,
+        rate_limit_middleware,
+        auth_middleware,
+    ]
 )
 
 app.add_routes([
@@ -187,7 +273,9 @@ app.add_routes([
     web.get("/api/verify", verify),
 ])
 
-# DB ulanish qismi
+
+# ── DB ────────────────────────────────────────────────────────────
+
 async def init_db() -> None:
     is_ssl = config("DB_SSL", cast=bool, default=False)
     ssl_ctx = ssl.create_default_context() if is_ssl else False
@@ -203,10 +291,9 @@ async def init_db() -> None:
                         "user": config("DB_USER"),
                         "password": config("DB_PASSWORD"),
                         "database": config("DB_DATABASE"),
-                        "ssl": ssl_ctx, # 🌟 False bo'lsa mahalliy dockerda SSL talab qilmaydi
+                        "ssl": ssl_ctx,
                     },
                 }
-            
             },
             "apps": {
                 "models": {
@@ -216,5 +303,4 @@ async def init_db() -> None:
             },
         }
     )
-    # Jadvallarni bazada avtomat hosil qilish
     await Tortoise.generate_schemas()

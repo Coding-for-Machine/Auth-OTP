@@ -164,23 +164,18 @@ async def login_handler(message: Message) -> None:
 # ─────────────────────────────────────────
 
 async def main() -> None:
-    """
-    Dasturni ishga tushiradi:
-        1. PostgreSQL ulanishini o'rnatadi.
-        2. aiohttp API serverni port 8080 da ko'taradi.
-        3. Telegram polling ni boshlaydi.
-    """
-    # DB
     await api.init_db()
 
-    # API server
+    # Redis
+    from utils.cache import init_redis, close_redis
+    await init_redis()
+
     runner = web.AppRunner(api.app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", 8080)
     await site.start()
     logger.info("API server: http://0.0.0.0:8080")
 
-    # Bot polling
     logger.info("Bot polling boshlandi...")
     polling_task = asyncio.create_task(dp.start_polling(bot))
 
@@ -189,6 +184,7 @@ async def main() -> None:
     finally:
         logger.info("To'xtatilmoqda...")
         await runner.cleanup()
+        await close_redis()          # ← Redis yopish
         try:
             await bot.session.close()
         except Exception:
