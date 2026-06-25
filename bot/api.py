@@ -157,7 +157,19 @@ async def otp_login(request: web.Request) -> web.Response:
     try:
         payload = OTPSchema(**body)
     except ValidationError as exc:
-        return web.json_response({"error": exc.errors()}, status=422)
+        # exc.errors() ro'yxatidan birinchi xato elementini xavfsiz ajratib olamiz
+        errors = exc.errors()
+        if errors and isinstance(errors, list):
+            error_msg = errors[0].get("msg", "Validatsiya xatosi yuz berdi")
+        else:
+            error_msg = "Kiritilgan ma'lumotlar noto'g'ri"
+            
+        # Pydantic qo'shadigan ortiqcha prefiksni chiroyli tozalaymiz
+        if error_msg.startswith("Value error, "):
+            error_msg = error_msg.replace("Value error, ", "")
+            
+        return web.json_response({"error": error_msg}, status=422)
+
 
     otp = payload.otp
     ip = request.remote or "unknown"
