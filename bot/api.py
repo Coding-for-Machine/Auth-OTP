@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from aiohttp import web
-from pydantic import BaseModel, field_validator, ValidationError
+from pydantic import BaseModel, model_validator, ValidationError
 from tortoise import Tortoise
 from tortoise.exceptions import OperationalError
 from decouple import config
@@ -36,15 +36,22 @@ _CORS = _load_cors_config()
 # ── Pydantic schema ───────────────────────────────────────────────
 
 class OTPSchema(BaseModel):
-    otp_code: str
+    otp: str
 
-    @field_validator("otp_code")
+    @model_validator(mode="before")
     @classmethod
-    def otp_must_be_six_digits(cls, v: str) -> str:
-        if not v.isdigit() or len(v) != 6:
-            raise ValueError("OTP 6 xonali raqam bo'lishi kerak")
-        return v
-
+    def validate_entire_input(cls, data: any) -> any:
+        # Agar yuborilgan ma'lumot dict bo'lmasa yoki otp kaliti bo'lmasa
+        if not isinstance(data, dict) or "otp" not in data:
+            raise ValueError("Yuborilgan ma'lumotlar formati noto'g'ri. 'otp' maydoni majburiy!")
+        
+        otp = str(data["otp"])
+        # 6 xonali raqam ekanligini tekshirish
+        if not otp.isdigit() or len(otp) != 6:
+            raise ValueError("OTP kodi aniq 6 xonali raqam bo'lishi kerak!")
+            
+        return data
+        
 
 # ── Middleware-lar ────────────────────────────────────────────────
 
@@ -213,13 +220,13 @@ async def otp_login(request: web.Request) -> web.Response:
         logger.error("Kesh tozalashda xato: %s", e)
 
     return web.json_response({
-        "token": jwt_token,
-        "user": {
-            "user_id": user.telegram_id,
-            "username": user.username,
-            "phone": user.phone,
-            "full_name": user.full_name,
-            "last_login": str(session.last_login),
+        "t": jwt_token,
+        "u": {
+            "id": user.telegram_id,
+            "u": user.username,
+            "p": user.phone,
+            "f": user.full_name,
+            "l": str(session.last_login),
         },
     })
 
@@ -241,13 +248,11 @@ async def get_user(request: web.Request) -> web.Response:
         return web.json_response({"error": "Ichki xato"}, status=500)
 
     return web.json_response({
-        "user": {
-            "user_id": user.telegram_id,
-            "username": user.username,
-            "phone": user.phone,
-            "full_name": user.full_name,
-            "last_login": last_login,
-        }
+            "id": user.telegram_id,
+            "u": user.username,
+            "p": user.phone,
+            "f": user.full_name,
+            "l": last_login,
     })
 
 
