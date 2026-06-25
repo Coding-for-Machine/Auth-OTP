@@ -15,12 +15,9 @@ async def init_redis() -> None:
         decode_responses=True,
         socket_connect_timeout=5,
         socket_timeout=5,
-        retry_on_timeout=True,
     )
-    # Ulanishni tekshiramiz
     await _redis.ping()
     logger.info("Redis ulanish muvaffaqiyatli.")
-
 
 async def _get_redis() -> aioredis.Redis:
     if _redis is None:

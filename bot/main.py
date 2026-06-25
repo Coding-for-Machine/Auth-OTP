@@ -164,9 +164,12 @@ async def login_handler(message: Message) -> None:
 # ─────────────────────────────────────────
 
 async def main() -> None:
+    # Webhook ni tozalaymiz — conflict bo'lmasligi uchun
+    await bot.delete_webhook(drop_pending_updates=True)
+    logger.info("Webhook o'chirildi.")
+
     await api.init_db()
 
-    # Redis
     from utils.cache import init_redis, close_redis
     await init_redis()
 
@@ -184,7 +187,7 @@ async def main() -> None:
     finally:
         logger.info("To'xtatilmoqda...")
         await runner.cleanup()
-        await close_redis()          # ← Redis yopish
+        await close_redis()
         try:
             await bot.session.close()
         except Exception:
