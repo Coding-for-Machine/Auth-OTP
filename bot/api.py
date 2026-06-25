@@ -65,7 +65,6 @@ async def error_middleware(request: web.Request, handler: Any) -> web.Response:
         logger.exception("Kutilmagan xato [%s %s]: %s", request.method, request.path, e)
         return web.json_response({"error": "Ichki server xatosi"}, status=500)
 
-
 @web.middleware
 async def cors_middleware(request: web.Request, handler: Any) -> web.Response:
     origin = request.headers.get("Origin", "")
@@ -160,7 +159,7 @@ async def otp_login(request: web.Request) -> web.Response:
     except ValidationError as exc:
         return web.json_response({"error": exc.errors()}, status=422)
 
-    otp = payload.otp_code
+    otp = payload.otp
     ip = request.remote or "unknown"
 
     try:
